@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Rommé – Punkte</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 16px; max-width: 1000px; }
+    h1,h2 { margin: 10px 0; }
+    .row { display:flex; gap:10px; flex-wrap:wrap; align-items:flex-end; }
+    label { display:block; font-size: 14px; color:#444; }
+    input, select, button { padding: 9px; font-size: 16px; }
+    input[type="number"] { width: 130px; }
+    .grow { flex: 1 1 280px; }
+    .card { border:1px solid #ddd; border-radius:12px; padding:12px; margin: 12px 0; }
+    table { border-collapse: collapse; width: 100%; margin-top: 10px; }
+    th, td { border: 1px solid #e3e3e3; padding: 8px; text-align: right; }
+    th:first-child, td:first-child { text-align: left; }
+    .muted { color:#666; font-size: 14px; }
+    .danger { border-color:#f0b4b4; }
+    .btnDanger { background:#fff; border:1px solid #f0b4b4; }
+  </style>
+</head>
+<body>
+  <h1>Rommé – Punkte</h1>
+  <p class="muted">Speichert alles lokal im Browser (localStorage). Kein Login, kein Server.</p>
+
+  <div class="card">
+    <h2>Spiel wählen</h2>
+    <div class="row">
+      <div>
+        <label>Gespeicherte Spiele</label>
+        <select id="gameSelect" style="min-width:260px;"></select>
+      </div>
+      <button id="btnLoad">Laden</button>
+      <button id="btnDeleteGame" class="btnDanger" title="löscht das ausgewählte Spiel">Spiel löschen</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Neues Spiel</h2>
+    <div class="row">
+      <div class="grow">
+        <label>Spielname</label>
+        <input id="newGameName" class="grow" placeholder="z.B. Freitag Abend" />
+      </div>
+      <div class="grow">
+        <label>Spieler (kommagetrennt)</label>
+        <input id="newPlayers" class="grow" placeholder="Anna,Ben,Caro" />
+      </div>
+      <button id="btnCreate">Erstellen</button>
+    </div>
+  </div>
+
+  <div id="playArea" class="card" style="display:none;">
+    <h2 id="playTitle">Aktuelles Spiel</h2>
+
+    <h3>Neue Runde</h3>
+    <div id="inputs" class="row"></div>
+    <div class="row" style="margin-top:8px;">
+      <button id="btnAddRound">Runde speichern</button>
+      <button id="btnUndo">Letzte Runde löschen</button>
+    </div>
+
+    <h3>Stand</h3>
+    <table id="totalsTable"></table>
+
+    <h3>Runden</h3>
+    <table id="roundsTable"></table>
+
+    <div class="row" style="margin-top:12px;">
+      <button id="btnExport">Export (JSON)</button>
+      <input id="importFile" type="file" accept="application/json" />
+      <button id="btnResetAll" class="btnDanger" title="löscht ALLE Spiele">Alles löschen</button>
+    </div>
+  </div>
+
+<script>
+/** Storage-Format:
+ * db = { games: [{id, name, createdAtISO, players:[...], rounds:[{player:points,...}], note? }], activeGameId? }
+ */
+const KEY = "romme_scores_v1";
+
+function nowISO() { return new Date().toISOString(); }
+function uid() { return Math.random().toString(16).slice(2) + "-" + Date.now().toString(16); }
+
+function loadDB() {
+  try { return JSON.parse(localStorage.getItem(KEY)) ?? { games: [], activeGameId: null }; }
+  catch { return { games: [], activeGameId: null }; }
+}
+function saveDB(db) { localStorage.setItem(KEY, JSON.stringify(db)); }
+
+let db = loadDB();
+let game = null;
+
+const elGameSelect = document.getElementById("gameSelect");
+const elPlayArea = document.getElementById("playArea");
+const elInputs = document.getElementById("inputs");
+const elTotalsTable = document.getElementById("totalsTable");
+const elRoundsTable = document.getElementById("roundsTable");
+const elPlayTitle = document.getElementById("playTitle");
+
+function parsePlayers(raw) {
+  return raw.split(",").map(s => s.trim()).filter(Boolean);
+}
+
+function getGameById(id) {
+  return db.games.find(g => g.id === id) ?? null;
+}
+
+function totals(g) {
+  const t = Object.fromEntries(g.players.map(p => [p, 0]));
+  for (const r of g.rounds) {
+    for (const p of g.players) t[p] += Number(r[p] ?? 0);
+  }
+  return t;
+}
+
+function renderGameSelect() {
+  elGameSelect.innerHTML = "";
+  if (!db.games.length) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "— keine Spiele gespeichert —";
+    elGameSelect.appendChild(opt);
+    return;
+  }
+  for (const g of db.games.slice().sort((a,b) => b.createdAtISO.localeCompare(a.createdAtISO))) {
+    const opt = document.createElement("option");
+    opt.value = g.id;
+    const date = new Date(g.createdAtISO).toLocaleString();
+    opt.textContent = `${g.name} (${g.players.length} Spieler) – ${date}`;
+    elGameSelect.appendChild(opt);
+  }
+  if (db.activeGameId && getGameById(db.activeGameId)) {
+    elGameSelect.value = db.activeGameId;
+  } else {
+    elGameSelect.value = db.games[0].id;
+  }
+}
+
+function renderPlayArea() {
+  if (!game) {
+    elPlayArea.style.display = "none";
+    return;
+  }
+  elPlayArea.style.display = "block";
+  const date = new Date(game.createdAtISO).toLocaleString();
+  elPlayTitle.textContent = `${game.name} – ${date}`;
+
+  // Inputs
+  elInputs.innerHTML = "";
+  for (const p of game.players) {
+    const div = document.createElement("div");
+    div.innerHTML = `
+      <label>${p}<br>
+        <input type="number" step="1" value="0" data-player="${p}">
+      </label>`;
+    elInputs.appendChild(div);
+  }
+
+  // Totals table
+  const t = totals(game);
+  elTotalsTable.innerHTML = `
+    <tr><th>Spieler</th><th>Summe</th></tr>
+    ${game.players.map(p => `<tr><td>${p}</td><td>${t[p]}</td></tr>`).join("")}
+  `;
+
+  // Rounds table
+  elRoundsTable.innerHTML = `
+    <tr>
+      <th>#</th>
+      ${game.players.map(p => `<th>${p}</th>`).join("")}
+    </tr>
+    ${game.rounds.map((r, i) => `
+      <tr>
+        <td style="text-align:left;">${i+1}</td>
+        ${game.players.map(p => `<td>${Number(r[p] ?? 0)}</td>`).join("")}
+      </tr>
+    `).join("")}
+  `;
+}
+
+function setActiveGame(id) {
+  game = getGameById(id);
+  db.activeGameId = id;
+  saveDB(db);
+  renderPlayArea();
+}
+
+document.getElementById("btnCreate").addEventListener("click", () => {
+  const name = (document.getElementById("newGameName").value || "").trim() || "Rommé";
+  const players = parsePlayers(document.getElementById("newPlayers").value || "");
+  if (players.length < 2) return alert("Bitte mindestens 2 Spielernamen eingeben (kommagetrennt).");
+
+  // Duplikate entfernen
+  const uniq = [];
+  for (const p of players) if (!uniq.includes(p)) uniq.push(p);
+
+  const g = { id: uid(), name, createdAtISO: nowISO(), players: uniq, rounds: [] };
+  db.games.push(g);
+  db.activeGameId = g.id;
+  saveDB(db);
+
+  renderGameSelect();
+  setActiveGame(g.id);
+
+  document.getElementById("newGameName").value = "";
+  document.getElementById("newPlayers").value = "";
+});
+
+document.getElementById("btnLoad").addEventListener("click", () => {
+  const id = elGameSelect.value;
+  if (!id) return;
+  setActiveGame(id);
+});
+
+document.getElementById("btnDeleteGame").addEventListener("click", () => {
+  const id = elGameSelect.value;
+  if (!id) return;
+  const g = getGameById(id);
+  if (!g) return;
+
+  if (!confirm(`Spiel "${g.name}" wirklich löschen?`)) return;
+
+  db.games = db.games.filter(x => x.id !== id);
+  if (db.activeGameId === id) db.activeGameId = db.games[0]?.id ?? null;
+  saveDB(db);
+
+  game = db.activeGameId ? getGameById(db.activeGameId) : null;
+  renderGameSelect();
+  renderPlayArea();
+});
+
+document.getElementById("btnAddRound").addEventListener("click", () => {
+  if (!game) return;
+
+  const round = {};
+  document.querySelectorAll("#inputs input").forEach(inp => {
+    round[inp.dataset.player] = Number(inp.value || 0);
+    inp.value = 0;
+  });
+
+  game.rounds.push(round);
+  saveDB(db);
+  renderPlayArea();
+});
+
+document.getElementById("btnUndo").addEventListener("click", () => {
+  if (!game || !game.rounds.length) return;
+  game.rounds.pop();
+  saveDB(db);
+  renderPlayArea();
+});
+
+document.getElementById("btnExport").addEventListener("click", () => {
+  const blob = new Blob([JSON.stringify(db, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "romme-punkte-backup.json";
+  a.click();
+  URL.revokeObjectURL(url);
+});
+
+document.getElementById("importFile").addEventListener("change", async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  try {
+    const txt = await file.text();
+    const imported = JSON.parse(txt);
+    if (!imported?.games || !Array.isArray(imported.games)) throw new Error("Format");
+    db = imported;
+    saveDB(db);
+    renderGameSelect();
+    if (db.activeGameId) setActiveGame(db.activeGameId);
+    else if (db.games[0]) setActiveGame(db.games[0].id);
+    else { game = null; renderPlayArea(); }
+  } catch {
+    alert("Import fehlgeschlagen (ungültige Datei).");
+  } finally {
+    e.target.value = "";
+  }
+});
+
+document.getElementById("btnResetAll").addEventListener("click", () => {
+  if (!confirm("Wirklich ALLE Spiele löschen?")) return;
+  localStorage.removeItem(KEY);
+  db = { games: [], activeGameId: null };
+  game = null;
+  renderGameSelect();
+  renderPlayArea();
+});
+
+// Init
+renderGameSelect();
+if (db.activeGameId && getGameById(db.activeGameId)) setActiveGame(db.activeGameId);
+else if (db.games[0]) setActiveGame(db.games[0].id);
+</script>
+</body>
+</html>
